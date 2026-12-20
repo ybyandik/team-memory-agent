@@ -28,8 +28,13 @@
   let notesMeeting = null;
   let ownerAnswer = null;
   const TRACK_TYPES = [".wav", ".mp3", ".m4a"];
+  const BASE = String(window.LIVE_BASE || "").replace(/\/$/, "");
 
   const $ = (id) => document.getElementById(id);
+
+  function url(path) {
+    return path.startsWith("/") ? BASE + path : path;
+  }
 
   function esc(value) {
     return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -49,7 +54,7 @@
   }
 
   async function api(path, options) {
-    const response = await fetch(path, options);
+    const response = await fetch(url(path), options);
     const text = await response.text();
     let body = null;
     try {
@@ -453,7 +458,7 @@
 
   function recordingHtml(rec) {
     const who = rec.speaker ? `${rec.speaker} · ` : "";
-    return `<div class="clip"><div><b>${esc(rec.filename)}</b><span class="meta">${esc(who)}${esc(rec.source)} · meeting ${rec.meeting_no}</span></div><audio controls preload="none" src="${esc(rec.url)}"></audio></div>`;
+    return `<div class="clip"><div><b>${esc(rec.filename)}</b><span class="meta">${esc(who)}${esc(rec.source)} · meeting ${rec.meeting_no}</span></div><audio controls preload="none" src="${esc(url(rec.url))}"></audio></div>`;
   }
 
   function lineHtml(line) {
@@ -848,7 +853,7 @@
     if (listening === runId) return;
     if (listening) return;
     listening = runId;
-    const source = new EventSource("/api/runs/" + encodeURIComponent(runId) + "/events");
+    const source = new EventSource(url("/api/runs/" + encodeURIComponent(runId) + "/events"));
     source.onmessage = (event) => {
       let data;
       try {
@@ -912,5 +917,5 @@
 
   $("mode-replay").onclick = () => setMode("replay");
   $("mode-live").onclick = () => setMode("live");
-  if (location.hash === "#live") setMode("live");
+  if (location.hash === "#live" || location.protocol === "http:" || location.protocol === "https:") setMode("live");
 })();

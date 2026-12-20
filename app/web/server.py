@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -15,12 +17,13 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, File, Form, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.agent.config import resolve_agent_model
 from app.commit.commit import CommitError
 from app.store import StoreError
+from app.web.demo_seed import default_db_path, seed_demo_if_empty
 from app.web.errors import ApiError
 from app.web.outputs import meeting_notes, who_owns, workload
 from app.web.review_api import decide, list_proposals
@@ -40,6 +43,13 @@ from app.web.transcribe import (
 from datagen.audio import Segment
 
 GUI_DIR = Path(__file__).resolve().parents[2] / "gui"
+
+
+def hosted_app() -> FastAPI:
+    """App the publish host imports. Seeds the demo when the database is empty."""
+    db = Path(os.environ["LIVE_DB"]) if os.environ.get("LIVE_DB") else default_db_path()
+    seed_demo_if_empty(db)
+    return create_app(db)
 
 
 def create_app(
@@ -80,6 +90,11 @@ def create_app(
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> FileResponse:
         return FileResponse(GUI_DIR / "favicon.svg", media_type="image/svg+xml")
+
+    @app.get("/", include_in_schema=False)
+    @app.get("/index.html", include_in_schema=False)
+    def gui_index() -> HTMLResponse:
+        return HTMLResponse(_index_html())
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -285,12 +300,38 @@ def create_app(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve the Team Memory GUI and the Live Mode API.")
-    parser.add_argument("--db", type=Path, required=True, help="Project SQLite database. Created when the team is saved.")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Project SQLite database. Created when the team is saved. Defaults to data/live/memory.sqlite.",
+    )
+    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    parser.add_argument(
+        "--no-seed",
+        action="store_true",
+        help="Do not load the demo team when the database is empty.",
+    )
     args = parser.parse_args(argv)
-    uvicorn.run(create_app(args.db), host=args.host, port=args.port, log_level="info")
+    db = args.db if args.db is not None else default_db_path()
+    if not args.no_seed:
+        seed_demo_if_empty(db)
+    uvicorn.run(create_app(db), host=args.host, port=args.port, log_level="info")
     return 0
+
+
+def _index_html() -> str:
+    """Serve the GUI with the host base path so Live Mode API calls stay in the app."""
+    page = (GUI_DIR / "index.html").read_text(encoding="utf-8")
+    base = (os.environ.get("BASE_PATH") or "").rstrip("/")
+    snippet = f"<script>window.LIVE_BASE={json.dumps(base)};</script>"
+    if base:
+        snippet = f'<base href="{html.escape(base, quote=True)}/">' + snippet
+    needle = '<script src="live.js"></script>'
+    if needle in page:
+        return page.replace(needle, snippet + needle, 1)
+    return page.replace("</html>", snippet + "</html>", 1)
 
 
 def _session_body(app: FastAPI) -> dict[str, Any]:
