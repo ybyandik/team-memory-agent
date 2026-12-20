@@ -1,0 +1,485 @@
+"""Live Mode server: the static GUI, the session API, and server-sent traces.
+
+    uv run python -m app.web --db data/live/memory.sqlite --port 8000
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.agent.config import resolve_agent_model
+from app.commit.commit import CommitError
+from app.store import StoreError
+from app.web.demo_seed import default_db_path, seed_demo_if_empty
+from app.web.errors import ApiError
+from app.web.identity import bind_host, current_viewer, published
+from app.web.outputs import meeting_notes, who_owns, workload
+from app.web.review_api import decide, list_proposals
+from app.web.runner import RunManager
+from app.web.session import LiveSession, parse_date
+from app.web.transcribe import (
+    CLIP_SUFFIXES,
+    MEDIA_TYPES,
+    TRACK_SUFFIXES,
+    FasterWhisperTranscriber,
+    TranscriptionError,
+    Transcriber,
+    WhisperUnavailable,
+    rows_from_segments,
+    whisper_status,
+)
+from datagen.audio import Segment
+
+GUI_DIR = Path(__file__).resolve().parents[2] / "gui"
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+MAX_TRACK_FILES = 8
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def hosted_app() -> FastAPI:
+    """App the publish host imports. Seeds the demo when the database is empty."""
+    db = Path(os.environ["LIVE_DB"]) if os.environ.get("LIVE_DB") else default_db_path()
+    seed_demo_if_empty(db)
+    return create_app(db)
+
+
+def create_app(
+    db: str | Path,
+    *,
+    transcriber: Transcriber | None = None,
+    whisper: str = "auto",
+    client: Any = None,
+) -> FastAPI:
+    """Build the app. `transcriber` replaces faster-whisper (tests pass a fake).
+
+    `whisper="off"` reports speech-to-text as unavailable even if the package
+    is installed, so the UI and the API can be tested without a model.
+    """
+    if whisper not in {"auto", "off"}:
+        raise ValueError("whisper must be 'auto' or 'off'")
+    session = LiveSession(Path(db))
+    runs = RunManager(session, client=client)
+    app = FastAPI(title="Team Memory Live Mode")
+    app.state.session = session
+    app.state.runs = runs
+    app.state.transcriber = transcriber
+    app.state.whisper = whisper
+    app.state.lazy_transcriber = None
+
+    @app.middleware("http")
+    async def _require_api_viewer(request: Request, call_next):
+        if request.url.path.startswith("/api/"):
+            refused = _guard_api(request)
+            if refused is not None:
+                return refused
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    @app.exception_handler(ApiError)
+    def _api_error(_request: Any, exc: ApiError) -> JSONResponse:
+        return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status)
+
+    @app.exception_handler(StoreError)
+    def _store_error(_request: Any, exc: StoreError) -> JSONResponse:
+        return JSONResponse({"error": "store", "message": str(exc)}, status_code=409)
+
+    @app.exception_handler(CommitError)
+    def _commit_error(_request: Any, exc: CommitError) -> JSONResponse:
+        return JSONResponse({"error": "commit", "message": str(exc)}, status_code=400)
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> FileResponse:
+        return FileResponse(GUI_DIR / "favicon.svg", media_type="image/svg+xml")
+
+    @app.get("/", include_in_schema=False)
+    @app.get("/index.html", include_in_schema=False)
+    def gui_index() -> HTMLResponse:
+        return HTMLResponse(_index_html())
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True, "ollama": ollama_status(), "whisper": _whisper_report(app)}
+
+    @app.get("/api/session")
+    def get_session() -> dict[str, Any]:
+        return _session_body(app)
+
+    @app.post("/api/session")
+    def post_session(body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ApiError(400, "bad_session", "Session setup must be a JSON object.")
+        session.setup(
+            project_id=str(body.get("project_id") or ""),
+            coordinator=str(body.get("coordinator") or ""),
+            members=body.get("members") or [],
+            meeting_date=parse_date(body.get("meeting_date")),
+        )
+        return _session_body(app)
+
+    @app.post("/api/meetings/next")
+    def next_meeting(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = body or {}
+        session.next_meeting(parse_date(payload.get("meeting_date")))
+        return _session_body(app)
+
+    @app.post("/api/transcript/lines")
+    def add_line(body: dict[str, Any]) -> dict[str, Any]:
+        return session.add_line(str(body.get("speaker") or ""), str(body.get("text") or ""))
+
+    @app.patch("/api/transcript/lines/{line_id}")
+    def edit_line(line_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        return session.edit_line(
+            line_id,
+            speaker=None if "speaker" not in body else str(body.get("speaker") or ""),
+            text=None if "text" not in body else str(body.get("text") or ""),
+        )
+
+    @app.post("/api/audio/clip")
+    def upload_clip(
+        file: UploadFile = File(...),
+        speaker: str = Form(...),
+        source: str = Form("upload"),
+    ) -> dict[str, Any]:
+        engine = _require_transcriber(app)
+        filename = Path(file.filename or "recording.webm").name
+        suffix = Path(filename).suffix.lower()
+        if suffix not in CLIP_SUFFIXES:
+            allowed = ", ".join(sorted(CLIP_SUFFIXES))
+            raise ApiError(400, "bad_audio", f"Upload a {allowed} file. {filename} is not one of those.")
+        if source not in {"microphone", "upload"}:
+            source = "upload"
+        chosen = session.canonical_speaker(speaker, filename=filename)
+        data = _read_audio(file)
+        if not data:
+            raise ApiError(400, "empty_audio", "That audio file is empty.")
+        recording_id, relative, dest = session.allocate_audio(suffix)
+        dest.write_bytes(data)
+        try:
+            raw = _transcribe(engine, dest)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+        segments = [Segment(chosen, start, end, text) for start, end, text in raw]
+        return session.commit_audio(
+            [
+                {
+                    "id": recording_id,
+                    "filename": filename,
+                    "path": relative,
+                    "speaker": chosen,
+                    "source": source,
+                }
+            ],
+            rows_from_segments(segments),
+        )
+
+    @app.post("/api/audio/tracks")
+    def upload_tracks(
+        files: list[UploadFile] = File(...),
+        speakers: str = Form(""),
+    ) -> dict[str, Any]:
+        engine = _require_transcriber(app)
+        if not files:
+            raise ApiError(400, "bad_audio", "Choose at least one speaker track (.wav, .mp3 or .m4a).")
+        if len(files) > MAX_TRACK_FILES:
+            raise ApiError(400, "too_many_tracks", f"Upload at most {MAX_TRACK_FILES} speaker tracks for one meeting.")
+        labels = _speaker_labels(speakers, len(files))
+        saved: list[Path] = []
+        recordings: list[dict[str, Any]] = []
+        segments: list[Segment] = []
+        try:
+            for upload, label in zip(files, labels, strict=True):
+                filename = Path(upload.filename or "track.wav").name
+                suffix = Path(filename).suffix.lower()
+                if suffix not in TRACK_SUFFIXES:
+                    allowed = ", ".join(sorted(TRACK_SUFFIXES))
+                    raise ApiError(400, "bad_audio", f"Speaker tracks must be {allowed} files. {filename} is not.")
+                chosen = session.canonical_speaker(label, filename=filename)
+                data = _read_audio(upload, filename=filename)
+                if not data:
+                    raise ApiError(400, "empty_audio", f"{filename} is empty.")
+                recording_id, relative, dest = session.allocate_audio(suffix)
+                dest.write_bytes(data)
+                saved.append(dest)
+                raw = _transcribe(engine, dest)
+                segments.extend(Segment(chosen, start, end, text) for start, end, text in raw)
+                recordings.append(
+                    {
+                        "id": recording_id,
+                        "filename": filename,
+                        "path": relative,
+                        "speaker": chosen,
+                        "source": "tracks",
+                    }
+                )
+            return session.commit_audio(recordings, rows_from_segments(segments))
+        except Exception:
+            for path in saved:
+                path.unlink(missing_ok=True)
+            raise
+
+    @app.get("/api/audio/{recording_id}")
+    def play_audio(recording_id: str) -> FileResponse:
+        rec, path = session.recording_file(recording_id)
+        media = MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+        return FileResponse(path, media_type=media, filename=rec["filename"], content_disposition_type="inline")
+
+    @app.post("/api/runs")
+    def start_run(body: dict[str, Any]) -> dict[str, Any]:
+        system = str(body.get("system") or "agent")
+        return runs.start(system)
+
+    @app.get("/api/runs/{run_id}")
+    def get_run(run_id: str) -> dict[str, Any]:
+        return runs.view(run_id)
+
+    @app.get("/api/runs/{run_id}/events")
+    def stream_run(run_id: str) -> StreamingResponse:
+        runs.view(run_id)
+
+        def generate():
+            sent = 0
+            while True:
+                view = runs.view(run_id)
+                events = view["events"]
+                while sent < len(events):
+                    yield _sse(events[sent])
+                    sent += 1
+                if view["status"] in {"completed", "failed"}:
+                    yield _sse(
+                        {
+                            "stage": "stream",
+                            "event": "end",
+                            "status": view["status"],
+                            "error": view.get("error"),
+                        }
+                    )
+                    return
+                time.sleep(0.05)
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/proposals")
+    def proposals() -> dict[str, Any]:
+        return list_proposals(session)
+
+    @app.post("/api/proposals/{proposal_id}/decision")
+    def decision(proposal_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        note = body.get("note")
+        return decide(
+            session,
+            proposal_id,
+            str(body.get("decision") or ""),
+            None if note is None else str(note),
+            confirm_blocked=body.get("confirm_blocked"),
+        )
+
+    @app.get("/api/tasks")
+    def tasks() -> dict[str, Any]:
+        return {"tasks": session.tasks()}
+
+    # Read-only outputs (design §3): computed by code from the approved list, no model call.
+    @app.get("/api/workload")
+    def workload_view() -> dict[str, Any]:
+        return workload(session)
+
+    @app.get("/api/owner")
+    def owner(q: str = "") -> dict[str, Any]:
+        return who_owns(session, q)
+
+    @app.get("/api/notes")
+    def notes(meeting: int | None = None) -> dict[str, Any]:
+        return meeting_notes(session, meeting)
+
+    if GUI_DIR.is_dir():
+        app.mount("/", StaticFiles(directory=str(GUI_DIR), html=True), name="gui")
+    return app
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Serve the Team Memory GUI and the Live Mode API.")
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Project SQLite database. Created when the team is saved. Defaults to data/live/memory.sqlite.",
+    )
+    parser.add_argument("--host", default=bind_host())
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    parser.add_argument(
+        "--no-seed",
+        action="store_true",
+        help="Do not load the demo team when the database is empty.",
+    )
+    args = parser.parse_args(argv)
+    db = args.db if args.db is not None else default_db_path()
+    if not args.no_seed:
+        seed_demo_if_empty(db)
+    uvicorn.run(create_app(db), host=args.host, port=args.port, log_level="info")
+    return 0
+
+
+def _guard_api(request: Request) -> JSONResponse | None:
+    viewer = current_viewer(request)
+    if not viewer.verified:
+        return JSONResponse(
+            {"error": "unauthorized", "message": "Sign in to use Live Mode."},
+            status_code=401,
+            headers={"Cache-Control": "private, no-store"},
+        )
+    request.state.viewer = viewer
+    if request.method in WRITE_METHODS and not _same_site_write(request):
+        return JSONResponse(
+            {"error": "forbidden", "message": "This change must come from the Live Mode page."},
+            status_code=403,
+            headers={"Cache-Control": "private, no-store"},
+        )
+    return None
+
+
+def _same_site_write(request: Request) -> bool:
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if site in {"same-origin", "none"}:
+        return True
+    if site:
+        return False
+    if published():
+        origin = (request.headers.get("origin") or "").strip()
+        return bool(origin) and origin.lower() != "null"
+    return True
+
+
+def _read_audio(upload: UploadFile, *, filename: str | None = None) -> bytes:
+    data = upload.file.read(MAX_AUDIO_BYTES + 1)
+    if len(data) > MAX_AUDIO_BYTES:
+        label = filename or Path(upload.filename or "recording").name
+        raise ApiError(413, "audio_too_large", f"{label} is larger than 25 MB.")
+    return data
+
+
+def _index_html() -> str:
+    """Serve the GUI with the host base path so Live Mode API calls stay in the app."""
+    page = (GUI_DIR / "index.html").read_text(encoding="utf-8")
+    base = (os.environ.get("BASE_PATH") or "").rstrip("/")
+    snippet = f"<script>window.LIVE_BASE={json.dumps(base)};</script>"
+    if base:
+        snippet = f'<base href="{html.escape(base, quote=True)}/">' + snippet
+    needle = '<script src="live.js"></script>'
+    if needle in page:
+        return page.replace(needle, snippet + needle, 1)
+    return page.replace("</html>", snippet + "</html>", 1)
+
+
+def _session_body(app: FastAPI) -> dict[str, Any]:
+    body = app.state.session.public()
+    body["run"] = app.state.runs.latest(body.get("meeting_no"))
+    return body
+
+
+def _whisper_report(app: FastAPI) -> dict[str, object]:
+    return whisper_status(forced_off=app.state.whisper == "off", injected=app.state.transcriber is not None)
+
+
+def _require_transcriber(app: FastAPI) -> Transcriber:
+    if app.state.transcriber is not None:
+        return app.state.transcriber
+    report = _whisper_report(app)
+    if not report["available"]:
+        raise ApiError(503, "whisper_unavailable", str(report["message"]))
+    if app.state.lazy_transcriber is None:
+        app.state.lazy_transcriber = FasterWhisperTranscriber()
+    return app.state.lazy_transcriber
+
+
+def _transcribe(engine: Transcriber, path: Path) -> list[tuple[float, float, str]]:
+    try:
+        raw = engine.transcribe(path)
+    except WhisperUnavailable as exc:
+        raise ApiError(503, "whisper_unavailable", str(exc) or str(_whisper_message())) from exc
+    except TranscriptionError as exc:
+        raise ApiError(502, "transcription_failed", str(exc)) from exc
+    except ApiError:
+        raise
+    except Exception as exc:
+        raise ApiError(502, "transcription_failed", f"Transcription failed: {exc}") from exc
+    return [(float(start), float(end), str(text).strip()) for start, end, text in raw]
+
+
+def _whisper_message() -> str:
+    return str(whisper_status(forced_off=True)["message"])
+
+
+def _speaker_labels(raw: str, count: int) -> list[str]:
+    text = (raw or "").strip()
+    if not text:
+        return [""] * count
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ApiError(400, "bad_speakers", "Speaker labels must be a JSON list, one name per file.") from exc
+    if not isinstance(parsed, list):
+        raise ApiError(400, "bad_speakers", "Speaker labels must be a JSON list, one name per file.")
+    labels = ["" if item is None else str(item) for item in parsed]
+    if len(labels) != count:
+        raise ApiError(400, "bad_speakers", f"Got {len(labels)} speaker labels for {count} audio files.")
+    return labels
+
+
+def _sse(payload: dict[str, Any]) -> str:
+    return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+
+
+def ollama_status() -> dict[str, Any]:
+    try:
+        model = resolve_agent_model()
+    except Exception as exc:
+        return {"available": False, "model": "", "message": str(exc)}
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=0.4) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        detail = exc.__class__.__name__
+        if isinstance(exc, urllib.error.URLError):
+            detail = "not reachable"
+        return {
+            "available": False,
+            "model": model,
+            "message": (
+                f"Ollama is {detail}. Agent and B2 need a running Ollama server with {model}. "
+                "B1 runs with no model."
+            ),
+        }
+    names = [item.get("name", "") for item in data.get("models", []) if isinstance(item, dict)]
+    present = any(name == model or name.split(":")[0] == model.split(":")[0] for name in names)
+    if present:
+        return {"available": True, "model": model, "message": f"Ollama is running and {model} is available."}
+    if names:
+        return {
+            "available": True,
+            "model": model,
+            "message": f"Ollama is running, but {model} is not pulled yet. B1 does not need it.",
+        }
+    return {
+        "available": True,
+        "model": model,
+        "message": "Ollama is running, but no models are pulled yet. B1 does not need a model.",
+    }
