@@ -25,7 +25,7 @@ from app.commit.commit import CommitError
 from app.store import StoreError
 from app.web.demo_seed import default_db_path, seed_demo_if_empty
 from app.web.errors import ApiError
-from app.web.identity import published, require_viewer
+from app.web.identity import bind_host, current_viewer, published
 from app.web.outputs import meeting_notes, who_owns, workload
 from app.web.review_api import decide, list_proposals
 from app.web.runner import RunManager
@@ -323,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Project SQLite database. Created when the team is saved. Defaults to data/live/memory.sqlite.",
     )
-    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    parser.add_argument("--host", default=bind_host())
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     parser.add_argument(
         "--no-seed",
@@ -339,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _guard_api(request: Request) -> JSONResponse | None:
-    viewer = require_viewer(request.headers)
+    viewer = current_viewer(request)
     if not viewer.verified:
         return JSONResponse(
             {"error": "unauthorized", "message": "Sign in to use Live Mode."},

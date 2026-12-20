@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.web.demo_seed import seed_demo_if_empty
+from app.web.identity import use_test_viewer
 from app.web.server import create_app, hosted_app, main
 
 
@@ -15,7 +16,9 @@ def test_empty_database_seeds_three_meetings_and_outputs(tmp_path: Path):
     assert seed_demo_if_empty(db) is True
     assert seed_demo_if_empty(db) is False
 
-    client = TestClient(create_app(db))
+    app = create_app(db)
+    use_test_viewer(app)
+    client = TestClient(app)
     session = client.get("/api/session").json()
     assert session["ready"] is True
     assert session["project_id"] == "demo"
@@ -46,7 +49,9 @@ def test_empty_database_seeds_three_meetings_and_outputs(tmp_path: Path):
 def test_hosted_app_seeds_and_serves_the_gui(tmp_path: Path, monkeypatch):
     db = tmp_path / "hosted.sqlite"
     monkeypatch.setenv("LIVE_DB", str(db))
-    client = TestClient(hosted_app())
+    hosted = hosted_app()
+    use_test_viewer(hosted)
+    client = TestClient(hosted)
     page = client.get("/")
     assert page.status_code == 200
     assert "Live Mode" in page.text
@@ -59,7 +64,9 @@ def test_hosted_app_seeds_and_serves_the_gui(tmp_path: Path, monkeypatch):
 
 def test_index_injects_the_host_base_path(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("BASE_PATH", "/apps/team-memory")
-    client = TestClient(create_app(tmp_path / "memory.sqlite"))
+    app = create_app(tmp_path / "memory.sqlite")
+    use_test_viewer(app)
+    client = TestClient(app)
     page = client.get("/").text
     assert 'window.LIVE_BASE="/apps/team-memory"' in page
     assert '<base href="/apps/team-memory/">' in page

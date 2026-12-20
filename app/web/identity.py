@@ -1,9 +1,10 @@
-"""Who is calling a published Live Mode request.
+"""Who is calling a Live Mode API request.
 
-Private and team apps already require a Grok Bot sign-in at the host gate.
-This module checks the signed identity header on API routes that read or
-change the project database. Local runs, with no app id set, use a simulated
-viewer so the existing GUI and tests keep working.
+The published host attaches a signed Grok Bot identity header. This module
+verifies that caller on every `/api/*` route. Locally, with neither
+`CURSOR_APP_ID` nor `VERCEL` set, a request without the header is treated as
+the simulated viewer in `cursor/identity.dev.js`, matching the official
+helper. Tests attach an explicit viewer override; production never does.
 """
 
 from __future__ import annotations
@@ -18,18 +19,12 @@ from jwt import PyJWKClient
 IDENTITY_HEADER_V2 = "x-cursor-identity-v2"
 IDENTITY_HEADER_V1 = "x-cursor-identity"
 
-# Invented local viewer. Never a real person's identity.
+# Same invented local viewer as cursor/identity.dev.js. Never a real person.
 _DEV_VIEWER = {
-    "verified": True,
-    "sub": "user:0",
+    "sub": "user:dev",
     "email": "dev@example.com",
-    "emailVerified": True,
     "name": "Dev Viewer",
-    "appVisibility": "private",
     "kind": "person",
-    "userId": 0,
-    "simulated": True,
-    "token": "",
 }
 
 _jwk_client: PyJWKClient | None = None
@@ -58,8 +53,41 @@ class Viewer:
         }
 
 
+TEST_VIEWER = Viewer(
+    verified=True,
+    sub="user:test",
+    name="Test Viewer",
+    email="test@example.com",
+    kind="person",
+    simulated=True,
+)
+
+
 def published() -> bool:
-    return bool((os.environ.get("CURSOR_APP_ID") or "").strip())
+    return bool((os.environ.get("CURSOR_APP_ID") or "").strip() or (os.environ.get("VERCEL") or "").strip())
+
+
+def bind_host() -> str:
+    """Local default is loopback. Bind all interfaces only when HOST is set or the app is hosted."""
+    explicit = (os.environ.get("HOST") or "").strip()
+    if explicit:
+        return explicit
+    if published():
+        return "0.0.0.0"
+    return "127.0.0.1"
+
+
+def use_test_viewer(app: Any, viewer: Viewer | None = None) -> None:
+    """Test helper: attach a viewer override. Ignored once the app is published."""
+    app.state.viewer_override = viewer or TEST_VIEWER
+
+
+def current_viewer(request: Any) -> Viewer:
+    if not published():
+        override = getattr(request.app.state, "viewer_override", None)
+        if override is not None:
+            return override
+    return get_viewer(request.headers)
 
 
 def get_viewer(headers: Mapping[str, str]) -> Viewer:
@@ -70,17 +98,12 @@ def get_viewer(headers: Mapping[str, str]) -> Viewer:
             return Viewer(verified=False, reason="missing_header")
         return _from_claims(_DEV_VIEWER, simulated=True)
     if not published():
-        # A local process never receives a host-signed header. Ignore a pasted
-        # token rather than treating it as a verified viewer.
         return _from_claims(_DEV_VIEWER, simulated=True)
     return _verify_token(token, v2=bool(_header(headers, IDENTITY_HEADER_V2)))
 
 
 def require_viewer(headers: Mapping[str, str]) -> Viewer:
-    viewer = get_viewer(headers)
-    if not viewer.verified:
-        return viewer
-    return viewer
+    return get_viewer(headers)
 
 
 def _verify_token(token: str, *, v2: bool) -> Viewer:

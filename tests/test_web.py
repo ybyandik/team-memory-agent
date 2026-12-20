@@ -25,6 +25,7 @@ from app.schemas import (
 )
 from app.trace.recorder import read_events
 from app.store import MemoryStore
+from app.web.identity import use_test_viewer
 from app.web.server import create_app, main
 from app.web.transcribe import WHISPER_UNAVAILABLE
 
@@ -64,6 +65,7 @@ class FakeTranscriber:
 def _client(tmp_path: Path, **kwargs) -> tuple[Path, TestClient]:
     db = tmp_path / "memory.sqlite"
     app = create_app(db, **kwargs)
+    use_test_viewer(app)
     return db, TestClient(app)
 
 
