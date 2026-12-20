@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -25,6 +25,7 @@ from app.commit.commit import CommitError
 from app.store import StoreError
 from app.web.demo_seed import default_db_path, seed_demo_if_empty
 from app.web.errors import ApiError
+from app.web.identity import published, require_viewer
 from app.web.outputs import meeting_notes, who_owns, workload
 from app.web.review_api import decide, list_proposals
 from app.web.runner import RunManager
@@ -43,6 +44,9 @@ from app.web.transcribe import (
 from datagen.audio import Segment
 
 GUI_DIR = Path(__file__).resolve().parents[2] / "gui"
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+MAX_TRACK_FILES = 8
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
 def hosted_app() -> FastAPI:
@@ -74,6 +78,17 @@ def create_app(
     app.state.transcriber = transcriber
     app.state.whisper = whisper
     app.state.lazy_transcriber = None
+
+    @app.middleware("http")
+    async def _require_api_viewer(request: Request, call_next):
+        if request.url.path.startswith("/api/"):
+            refused = _guard_api(request)
+            if refused is not None:
+                return refused
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "private, no-store"
+        return response
 
     @app.exception_handler(ApiError)
     def _api_error(_request: Any, exc: ApiError) -> JSONResponse:
@@ -149,7 +164,7 @@ def create_app(
         if source not in {"microphone", "upload"}:
             source = "upload"
         chosen = session.canonical_speaker(speaker, filename=filename)
-        data = file.file.read()
+        data = _read_audio(file)
         if not data:
             raise ApiError(400, "empty_audio", "That audio file is empty.")
         recording_id, relative, dest = session.allocate_audio(suffix)
@@ -181,6 +196,8 @@ def create_app(
         engine = _require_transcriber(app)
         if not files:
             raise ApiError(400, "bad_audio", "Choose at least one speaker track (.wav, .mp3 or .m4a).")
+        if len(files) > MAX_TRACK_FILES:
+            raise ApiError(400, "too_many_tracks", f"Upload at most {MAX_TRACK_FILES} speaker tracks for one meeting.")
         labels = _speaker_labels(speakers, len(files))
         saved: list[Path] = []
         recordings: list[dict[str, Any]] = []
@@ -193,7 +210,7 @@ def create_app(
                     allowed = ", ".join(sorted(TRACK_SUFFIXES))
                     raise ApiError(400, "bad_audio", f"Speaker tracks must be {allowed} files. {filename} is not.")
                 chosen = session.canonical_speaker(label, filename=filename)
-                data = upload.file.read()
+                data = _read_audio(upload, filename=filename)
                 if not data:
                     raise ApiError(400, "empty_audio", f"{filename} is empty.")
                 recording_id, relative, dest = session.allocate_audio(suffix)
@@ -319,6 +336,44 @@ def main(argv: list[str] | None = None) -> int:
         seed_demo_if_empty(db)
     uvicorn.run(create_app(db), host=args.host, port=args.port, log_level="info")
     return 0
+
+
+def _guard_api(request: Request) -> JSONResponse | None:
+    viewer = require_viewer(request.headers)
+    if not viewer.verified:
+        return JSONResponse(
+            {"error": "unauthorized", "message": "Sign in to use Live Mode."},
+            status_code=401,
+            headers={"Cache-Control": "private, no-store"},
+        )
+    request.state.viewer = viewer
+    if request.method in WRITE_METHODS and not _same_site_write(request):
+        return JSONResponse(
+            {"error": "forbidden", "message": "This change must come from the Live Mode page."},
+            status_code=403,
+            headers={"Cache-Control": "private, no-store"},
+        )
+    return None
+
+
+def _same_site_write(request: Request) -> bool:
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if site in {"same-origin", "none"}:
+        return True
+    if site:
+        return False
+    if published():
+        origin = (request.headers.get("origin") or "").strip()
+        return bool(origin) and origin.lower() != "null"
+    return True
+
+
+def _read_audio(upload: UploadFile, *, filename: str | None = None) -> bytes:
+    data = upload.file.read(MAX_AUDIO_BYTES + 1)
+    if len(data) > MAX_AUDIO_BYTES:
+        label = filename or Path(upload.filename or "recording").name
+        raise ApiError(413, "audio_too_large", f"{label} is larger than 25 MB.")
+    return data
 
 
 def _index_html() -> str:
